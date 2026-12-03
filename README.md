@@ -27,3 +27,8 @@ Execute the following using provided model:
 $ ./JetRacer_RoadFollowing -p ../drive_road_following_model_cpp.pt -f 10 -m 4
 ```
 To exit, simply press ctrl+c in the terminal. The application handles SIGINT to gracefully stop JetRacer.
+
+## Driving safety
+* In the road-following (ML) state the model drives. The gamepad takes over only while the dead-man button (`deadManButton` in `config/config.ini`) is held; releasing it stops the car and hands control back to the model.
+* If the model sends no command for `modelTimeoutMs` (default 300 ms) while it is driving, the car is stopped until commands resume.
+* The stop button stops the car immediately and then shuts the application down.

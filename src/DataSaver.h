@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <DriveCommands.h>
 #include <GenericListener.h>
@@ -70,6 +71,11 @@ public:
     bool startThread();
 
     /**
+     * Stops the saving thread, waking it if it waits for an image.
+     */
+    void stop();
+
+    /**
      * The main body of the data saver thread.
      *  @return nullptr.
      */
@@ -82,6 +88,10 @@ private:
     std::string mFolderName;
     /** The latest image received from the camera talker. */
     cv::Mat mImage;
+    /** Copy of mImage that the saving thread encodes outside the lock. */
+    cv::Mat mImageToSave;
+    /** Set by stop() so the woken thread exits. */
+    std::atomic<bool> mStopRequested;
     /** The latest drive command received from the talker. */
     DriveCommands mDriveCommands;
 };

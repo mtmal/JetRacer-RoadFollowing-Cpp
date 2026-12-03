@@ -55,5 +55,5 @@ include_directories(src)
 add_executable(test_configParser tests/test_configParser.cpp src/Configuration.cpp)
 
 # build the road following app
-add_executable(JetRacer_RoadFollowing src/CameraDriveAdapter.cpp src/StateMachine.cpp src/Configuration.cpp src/DataSaver.cpp src/OledWrapper.cpp src/main.cpp)
+add_executable(JetRacer_RoadFollowing src/CameraDriveAdapter.cpp src/DriveArbiter.cpp src/StateMachine.cpp src/Configuration.cpp src/DataSaver.cpp src/OledWrapper.cpp src/main.cpp)
 target_link_libraries(JetRacer_RoadFollowing JetracerUtils CSI_Camera JetRacer I2C TorchInference OLED-0.91in ${TORCH_LIBRARIES} ${OpenCV_LIBRARIES} -lstdc++fs)
