@@ -46,6 +46,12 @@ bool strToBool(const std::string& value)
 {
     return value == "true" || value == "True" || value == "1";
 }
+
+int getInt(const Configuration& config, const std::string& key, const int defaultValue)
+{
+    Configuration::const_iterator it = config.find(key);
+    return (it == config.end()) ? defaultValue : std::stoi(it->second, nullptr, 0);
+}
 } // end of anonymouse namespace 
 
 StateMachine::StateMachine(const Configuration& config, ICameraTalker* camera)
@@ -53,6 +59,7 @@ StateMachine::StateMachine(const Configuration& config, ICameraTalker* camera)
   GenericTalker<DriveCommands>(),
   mConfig(config),
   mRacer(-1),
+  mArbiter(getInt(config, "modelTimeoutMs", 300)),
   mOled(std::stoi(mConfig.at("oledAddress"), nullptr, 0), std::stoi(mConfig.at("oledMaxWait"))),
   mCamera(camera),
   mDataSaver(config),
@@ -61,7 +68,8 @@ StateMachine::StateMachine(const Configuration& config, ICameraTalker* camera)
   mGamepad(),
   mGamepadDrive(std::stoi(mConfig.at("steeringAxis")), std::stoi(mConfig.at("throttleAxis"))),
   mTorchDrive(),
-  mRcOverride(false)
+  mRcOverride(false),
+  mStopped(false)
 {
     sem_init(&mSemaphore, 0, 0);
 
@@ -74,11 +82,15 @@ StateMachine::StateMachine(const Configuration& config, ICameraTalker* camera)
     mButtonActions[std::stoi(mConfig.at("stopButton"))] = &StateMachine::processStopButton;
     mButtonActions[std::stoi(mConfig.at("stateConfButton"))] = &StateMachine::processStateConfButton;
     mButtonActions[std::stoi(mConfig.at("rcOverrideButton"))] = &StateMachine::processRcOverrideButton;
+    mButtonActions[getInt(config, "deadManButton", 4)] = &StateMachine::processDeadManButton;
 
     mGamepad.registerTo(this);
     mGamepad.registerTo(&mGamepadDrive);
-    mRacer.registerTo(&mGamepadDrive);
-    mRacer.registerTo(&mTorchDrive);
+    // The racer listens only to the arbiter, which picks the gamepad or the model and serialises
+    // their commands (they come from different threads).
+    mRacer.registerTo(&mArbiter);
+    mArbiter.gamepadInput().registerTo(&mGamepadDrive);
+    mArbiter.modelInput().registerTo(&mTorchDrive);
 }
 
 StateMachine::~StateMachine()
@@ -109,6 +121,13 @@ bool StateMachine::initialise()
         return false;
     }
 
+    if (!mArbiter.start())
+    {
+        puts("Failed to start drive arbiter watchdog");
+        return false;
+    }
+    mArbiter.setManual(true); // start in RC
+
     if (mGamepad.initialise(mConfig.at("gamepadDevice").c_str()))
     {
         if (mGamepad.startThread())
@@ -132,13 +151,27 @@ bool StateMachine::initialise()
 
 void StateMachine::stop()
 {
-    mDataSaver.stopThread(true);
-    mGamepad.stopThread();
+    if (mStopped)
+    {
+        return;
+    }
+    mStopped = true;
+
+    // Stop the car first, then the threads that could send new commands.
+    mArbiter.emergencyStop();
+    mCamera->stopCamera();
+    mDataSaver.stop();
+    // The pinned Gamepad blocks in read() until the next event, so a plain stopThread() hangs
+    // (e.g. on Ctrl+C). Cancel it instead; switch to stopThread() once the gamepad_controller
+    // submodule is bumped to the version that polls with a timeout.
+    mGamepad.stopThread(true);
     mGamepad.unregisterFrom(this);
     mGamepad.unregisterFrom(&mGamepadDrive);
-    mRacer.unregisterFrom(&mGamepadDrive);
-    mRacer.unregisterFrom(&mTorchDrive);
-    mCamera->stopCamera();
+    mArbiter.gamepadInput().unregisterFrom(&mGamepadDrive);
+    mArbiter.modelInput().unregisterFrom(&mTorchDrive);
+    mArbiter.stop();
+    mRacer.unregisterFrom(&mArbiter);
+    mRacer.setSteering(0.0f);
     mRacer.setThrottle(0.0f);
 }
 
@@ -164,9 +197,20 @@ void StateMachine::update(const GamepadEventData& eventData)
 
 void StateMachine::processStopButton(const short value)
 {
-    printf("processStopButton, value=%d \n", value);
-    stop();
-    sem_post(&mSemaphore);
+    // Runs on the gamepad thread: stopping (joining) that thread from here is impossible, and
+    // unregistering listeners here would modify the list being notified. So only stop the car
+    // and wake the main thread, which tears everything down. Act on press only, not release.
+    if (0 != value)
+    {
+        printf("processStopButton, value=%d \n", value);
+        mArbiter.emergencyStop();
+        sem_post(&mSemaphore);
+    }
+}
+
+void StateMachine::processDeadManButton(const short value)
+{
+    mArbiter.setDeadMan(0 != value);
 }
 
 void StateMachine::processRcOverrideButton(const short value)
@@ -176,6 +220,8 @@ void StateMachine::processRcOverrideButton(const short value)
     if (mRcOverride)
     {
         mPreviousState = mState;
+        // Stop the car while the menu is open. In ML the stick still only drives with the dead-man button.
+        mArbiter.setManual(ML != mState);
         switch (mState)
         {
             case ML:
@@ -183,7 +229,6 @@ void StateMachine::processRcOverrideButton(const short value)
                 [[fallthrough]];
             case RC_IMAGES:
                 mCamera->pause();
-                mRacer.update(DriveCommands(0.0f, 0.0f));
                 break;
             default:
                 break;
@@ -222,13 +267,14 @@ void StateMachine::processStateConfButton(const short value)
                 if (mDataSaver.isRunning())
                 {
                     puts("Stopping datasaver thread");
-                    mDataSaver.stopThread(true);
+                    mDataSaver.stop();
                 }
                 puts("Unregistering data saver");
                 static_cast<GenericListener<DriveCommands>&>(mDataSaver).unregisterFrom(&mGamepadDrive);
                 static_cast<GenericListener<CameraData>&>(mDataSaver).unregisterFrom(mCamera);
                 puts("Unregistering torch drive");
                 static_cast<GenericListener<CameraData>&>(mTorchDrive).unregisterFrom(mCamera);
+                mArbiter.setManual(true);
                 break;
             case RC_IMAGES:
                 puts("Unregistering torch drive");
@@ -246,12 +292,13 @@ void StateMachine::processStateConfButton(const short value)
                     puts("Starting datasaver thread");
                     mDataSaver.startThread();
                 }
+                mArbiter.setManual(true);
                 break;
             case ML:
                 if (mDataSaver.isRunning())
                 {
                     puts("Stopping datasaver thread");
-                    mDataSaver.stopThread(true);
+                    mDataSaver.stop();
                 }
                 if (!mTorchDrive.isInitialised())
                 {
@@ -265,6 +312,7 @@ void StateMachine::processStateConfButton(const short value)
                 static_cast<GenericListener<DriveCommands>&>(mDataSaver).unregisterFrom(&mGamepadDrive);
                 static_cast<GenericListener<CameraData>&>(mDataSaver).unregisterFrom(mCamera);
                 puts("Registering torch drive");
+                mArbiter.setManual(false);
                 static_cast<GenericListener<CameraData>&>(mTorchDrive).registerTo(mCamera);
                 if (!mCamera->isRunning())
                 {

@@ -30,6 +30,7 @@
 #include <NvidiaRacer.h>
 #include "CameraDriveAdapter.h"
 #include "DataSaver.h"
+#include "DriveArbiter.h"
 #include "OledWrapper.h"
 
 class Configuration;
@@ -64,7 +65,8 @@ public:
     bool initialise();
 
     /**
-     * Stops all threads.
+     * Stops the racer and all threads. Must be called from the main thread, never from a gamepad or
+     * camera callback (it joins those threads).
      */
     void stop();
 
@@ -84,10 +86,18 @@ public:
 
 protected:
     /**
-     * Processes stop button event, i.e., stops all threads and exists the application.
+     * Processes stop button event: stops the racer at once and wakes the main thread, which then
+     * stops all threads and exits the application.
      *  @param value the value of the button, 1 for pressed.
      */
     void processStopButton(const short value);
+
+    /**
+     * Processes the dead-man button event. While it is held in road-following (ML) mode, the gamepad
+     * drives instead of the model.
+     *  @param value the value of the button, 1 for pressed.
+     */
+    void processDeadManButton(const short value);
 
     /**
      * Processes RC override button event, i.e., pauses the camera and allows for RC to drive the racer.
@@ -117,6 +127,8 @@ private:
     const Configuration& mConfig;
     /** The racer class. */
     NvidiaRacer mRacer;
+    /** Decides whether the gamepad or the model drives the racer; the only talker the racer listens to. */
+    DriveArbiter mArbiter;
     /** The OLED wrapper class. */
     OledWrapper mOled;
     /** Pointer to camera interface for either mono or stereo camera. */
@@ -135,6 +147,8 @@ private:
     CameraDriveAdapter mTorchDrive;
     /** Flag indicating if the remote-controlled override state has been activated. */
     bool mRcOverride;
+    /** True once stop() has run. */
+    bool mStopped;
     /** Semaphore for pausing the main application thread. */
     sem_t mSemaphore;
     /** Map of actions for associated gamepad axis events. */

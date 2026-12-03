@@ -57,7 +57,9 @@ DataSaver::DataSaver(const Configuration& config)
   GenericThread<DataSaver>(),
   mUid(0),
   mFolderName(),
-  mImage()
+  mImage(),
+  mImageToSave(),
+  mStopRequested(false)
 {
     if (strToBool(config.at("isMono")))
     {
@@ -73,7 +75,17 @@ DataSaver::DataSaver(const Configuration& config)
 
 DataSaver::~DataSaver()
 {
-    stopThread(true);
+    stop();
+}
+
+void DataSaver::stop()
+{
+    if (isRunning())
+    {
+        mStopRequested.store(true);
+        sem_post(&mSemaphore);
+        stopThread();
+    }
 }
 
 void DataSaver::update(const CameraData& cameraData)
@@ -101,6 +113,12 @@ bool DataSaver::startThread()
 {
     // only create folder when we start the data saver thread
     std::experimental::filesystem::create_directories(mFolderName);
+    mStopRequested.store(false);
+    // Drop wake-ups left from a previous run.
+    while (0 == sem_trywait(&mSemaphore))
+    {
+        ;
+    }
     return GenericThread<DataSaver>::startThread();
 }
 
@@ -109,16 +127,27 @@ void* DataSaver::threadBody()
     int bytesWritten;
     char path[256] = {0};
     
-    while (isRunning())
+    bool save;
+    // Own stop flag: with the pinned GenericThread, isRunning() can still be false when this starts.
+    while (!mStopRequested.load())
     {
-        if (0 == sem_wait(&mSemaphore))
+        if (0 == sem_wait(&mSemaphore) && !mStopRequested.load())
         {
-            ScopedLock lock(mMutex);
-            if (fabs(mDriveCommands.mThrottle) > 1e-6f)
             {
-                bytesWritten = snprintf(path, 256, "%s/%f_%f_%lu.jpg", mFolderName.c_str(), mDriveCommands.mSteering, mDriveCommands.mThrottle, mUid++);
-                memset(path + bytesWritten, '\0', 256 - bytesWritten);
-                imwrite(path, mImage);
+                // Copy under the lock and encode outside it: the camera thread calls update() and
+                // must not wait for a JPEG encode and a file write.
+                ScopedLock lock(mMutex);
+                save = fabs(mDriveCommands.mThrottle) > 1e-6f;
+                if (save)
+                {
+                    mImage.copyTo(mImageToSave);
+                    bytesWritten = snprintf(path, 256, "%s/%f_%f_%lu.jpg", mFolderName.c_str(), mDriveCommands.mSteering, mDriveCommands.mThrottle, mUid++);
+                    memset(path + bytesWritten, '\0', 256 - bytesWritten);
+                }
+            }
+            if (save)
+            {
+                imwrite(path, mImageToSave);
                 printf("Image saved at: %s \n", path);
             }
         }

@@ -63,7 +63,6 @@ void CameraDriveAdapter::update(const CameraData& camData)
 {
     DriveCommands driveCommands;
     at::Tensor output;
-    printf("Received image! \n");
     if (camData.mImage.size() == 1)
     {
         mTorchInference.processImage(mTTA, camData.mImage[0].createMatHeader(), output);
